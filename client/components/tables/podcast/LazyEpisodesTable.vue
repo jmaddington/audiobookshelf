@@ -99,6 +99,12 @@ export default {
           text: this.$strings.MessageQuickMatchAllEpisodes,
           action: 'quick-match-episodes'
         })
+        if (this.mediaMetadata.feedUrl) {
+          menuItems.push({
+            text: this.$strings.LabelDownloadAllUndownloadedEpisodes,
+            action: 'download-all-episodes'
+          })
+        }
       }
       menuItems.push({
         text: this.allEpisodesFinished ? this.$strings.MessageMarkAllEpisodesNotFinished : this.$strings.MessageMarkAllEpisodesFinished,
@@ -272,6 +278,10 @@ export default {
         if (this.processing) return
 
         this.markAllEpisodesFinished()
+      } else if (action === 'download-all-episodes') {
+        if (this.processing) return
+
+        this.downloadAllEpisodes()
       }
     },
     markAllEpisodesFinished() {
@@ -317,6 +327,95 @@ export default {
         type: 'yesNo'
       }
       this.$store.commit('globals/setConfirmPrompt', payload)
+    },
+    async downloadAllEpisodes() {
+      if (!this.mediaMetadata.feedUrl) {
+        this.$toast.error(this.$strings.ToastNoRSSFeed)
+        return
+      }
+
+      this.processing = true
+
+      try {
+        const payload = await this.$axios.$post('/api/podcasts/feed', { rssFeed: this.mediaMetadata.feedUrl })
+        this.processing = false
+
+        if (!payload || !payload.podcast || !payload.podcast.episodes || !payload.podcast.episodes.length) {
+          this.$toast.info(this.$strings.ToastPodcastNoEpisodesInFeed)
+          return
+        }
+
+        const allEpisodes = payload.podcast.episodes
+        const undownloadedEpisodes = this.filterUndownloadedEpisodes(allEpisodes)
+
+        if (undownloadedEpisodes.length === 0) {
+          this.$toast.info(this.$strings.MessageNoUndownloadedEpisodes)
+          return
+        }
+
+        const confirmPayload = {
+          message: this.$getString('MessageConfirmDownloadAllEpisodes', [undownloadedEpisodes.length]),
+          callback: (confirmed) => {
+            if (confirmed) {
+              this.downloadEpisodes(undownloadedEpisodes)
+            }
+          },
+          type: 'yesNo'
+        }
+        this.$store.commit('globals/setConfirmPrompt', confirmPayload)
+      } catch (error) {
+        console.error('Failed to get podcast feed', error)
+        this.processing = false
+        this.$toast.error(this.$strings.ToastPodcastGetFeedFailed)
+      }
+    },
+    filterUndownloadedEpisodes(rssEpisodes) {
+      const downloadedEpisodeGuidMap = {}
+      const downloadedEpisodeUrlMap = {}
+
+      // Build maps of already downloaded episodes
+      this.episodes.forEach((episode) => {
+        if (episode.enclosure?.guid) downloadedEpisodeGuidMap[episode.enclosure.guid] = episode.id
+        if (episode.enclosure?.url) {
+          const cleanUrl = this.getCleanEpisodeUrl(episode.enclosure.url)
+          downloadedEpisodeUrlMap[cleanUrl] = episode.id
+        }
+      })
+
+      // Filter out already downloaded episodes
+      return rssEpisodes.filter((ep) => {
+        if (!ep.enclosure?.url) return false
+
+        const isDownloaded = (ep.guid && downloadedEpisodeGuidMap[ep.guid]) || (ep.enclosure?.url && downloadedEpisodeUrlMap[this.getCleanEpisodeUrl(ep.enclosure.url)])
+
+        return !isDownloaded
+      })
+    },
+    getCleanEpisodeUrl(url) {
+      if (!url) return ''
+      return url.split('?')[0].trim()
+    },
+    async downloadEpisodes(episodesToDownload) {
+      const payloadSize = JSON.stringify(episodesToDownload).length
+      const sizeInMb = payloadSize / 1024 / 1024
+      const sizeInMbPretty = sizeInMb.toFixed(2) + 'MB'
+
+      if (sizeInMb > 9.99) {
+        this.$toast.error(`Request is too large (${sizeInMbPretty}) should be < 10Mb`)
+        return
+      }
+
+      this.processing = true
+
+      try {
+        await this.$axios.$post(`/api/podcasts/${this.libraryItem.id}/download-episodes`, episodesToDownload)
+        this.processing = false
+        this.$toast.success(this.$getString('ToastStartedDownloadingAllEpisodes', [episodesToDownload.length]))
+      } catch (error) {
+        console.error('Failed to download episodes', error)
+        this.processing = false
+        this.$toast.error(error.response?.data || 'Failed to download episodes')
+      }
     },
     addToPlaylist(episode) {
       this.$store.commit('globals/setSelectedPlaylistItems', [{ libraryItem: this.libraryItem, episode }])

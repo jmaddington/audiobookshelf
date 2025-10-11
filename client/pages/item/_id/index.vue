@@ -113,6 +113,14 @@
               <ui-icon-btn icon="search" class="mx-0.5" :aria-label="$strings.LabelFindEpisodes" :loading="fetchingRSSFeed" outlined @click="findEpisodesClick" />
             </ui-tooltip>
 
+            <!-- Download All Episodes Button -->
+            <ui-tooltip v-if="isPodcast && userIsAdminOrUp" :text="$strings.LabelDownloadAllEpisodes || 'Download all episodes'" direction="top">
+              <ui-btn color="bg-primary" :padding-x="4" small class="flex items-center h-9 mx-0.5" :loading="downloadingAllEpisodes" @click="downloadAllEpisodesClick">
+                <span class="material-symbols text-2xl -ml-2 pr-1 text-white">download</span>
+                {{ $strings.LabelDownloadAllEpisodes || 'Download All Episodes' }}
+              </ui-btn>
+            </ui-tooltip>
+
             <ui-context-menu-dropdown v-if="contextMenuItems.length" :items="contextMenuItems" :menu-width="148" @action="contextMenuAction">
               <template #default="{ showMenu, clickShowMenu, disabled }">
                 <button type="button" :disabled="disabled" class="mx-0.5 icon-btn bg-primary border border-gray-600 w-9 h-9 rounded-md flex items-center justify-center relative" aria-haspopup="listbox" :aria-expanded="showMenu" :aria-label="$strings.LabelMore" @click.stop.prevent="clickShowMenu">
@@ -176,6 +184,7 @@ export default {
       resettingProgress: false,
       isProcessingReadUpdate: false,
       fetchingRSSFeed: false,
+      downloadingAllEpisodes: false,
       showPodcastEpisodeFeed: false,
       podcastFeedEpisodes: [],
       episodesDownloading: [],
@@ -455,6 +464,98 @@ export default {
         this.playItem(bookmark.time)
       }
       this.showBookmarksModal = false
+    },
+    async downloadAllEpisodesClick() {
+      if (!this.mediaMetadata.feedUrl) {
+        return this.$toast.error(this.$strings.ToastNoRSSFeed)
+      }
+
+      this.downloadingAllEpisodes = true
+
+      try {
+        // Fetch RSS feed episodes
+        const payload = await this.$axios.$post('/api/podcasts/feed', { rssFeed: this.mediaMetadata.feedUrl })
+
+        if (!payload || !payload.podcast || !payload.podcast.episodes || !payload.podcast.episodes.length) {
+          this.downloadingAllEpisodes = false
+          this.$toast.info(this.$strings.ToastPodcastNoEpisodesInFeed)
+          return
+        }
+
+        const allEpisodes = payload.podcast.episodes
+        const undownloadedEpisodes = this.filterUndownloadedEpisodes(allEpisodes)
+
+        if (undownloadedEpisodes.length === 0) {
+          this.downloadingAllEpisodes = false
+          this.$toast.info(this.$strings.MessageNoUndownloadedEpisodes)
+          return
+        }
+
+        // Show confirmation dialog
+        const confirmPayload = {
+          message: this.$getString('MessageConfirmDownloadAllEpisodes', [undownloadedEpisodes.length]),
+          callback: (confirmed) => {
+            if (confirmed) {
+              this.downloadEpisodesFromRSSFeed(undownloadedEpisodes)
+            } else {
+              this.downloadingAllEpisodes = false
+            }
+          },
+          type: 'yesNo'
+        }
+        this.$store.commit('globals/setConfirmPrompt', confirmPayload)
+      } catch (error) {
+        console.error('Failed to get podcast feed', error)
+        this.downloadingAllEpisodes = false
+        this.$toast.error(this.$strings.ToastPodcastGetFeedFailed)
+      }
+    },
+    filterUndownloadedEpisodes(rssEpisodes) {
+      const downloadedEpisodeGuidMap = {}
+      const downloadedEpisodeUrlMap = {}
+
+      // Build maps of already downloaded episodes
+      this.libraryItem.media.episodes.forEach((episode) => {
+        if (episode.enclosure?.guid) downloadedEpisodeGuidMap[episode.enclosure.guid] = episode.id
+        if (episode.enclosure?.url) {
+          const cleanUrl = this.getCleanEpisodeUrl(episode.enclosure.url)
+          downloadedEpisodeUrlMap[cleanUrl] = episode.id
+        }
+      })
+
+      // Filter out already downloaded episodes
+      return rssEpisodes.filter((ep) => {
+        if (!ep.enclosure?.url) return false
+
+        const isDownloaded = (ep.guid && downloadedEpisodeGuidMap[ep.guid]) || (ep.enclosure?.url && downloadedEpisodeUrlMap[this.getCleanEpisodeUrl(ep.enclosure.url)])
+
+        return !isDownloaded
+      })
+    },
+    getCleanEpisodeUrl(url) {
+      if (!url) return ''
+      return url.split('?')[0].trim()
+    },
+    async downloadEpisodesFromRSSFeed(episodesToDownload) {
+      const payloadSize = JSON.stringify(episodesToDownload).length
+      const sizeInMb = payloadSize / 1024 / 1024
+      const sizeInMbPretty = sizeInMb.toFixed(2) + 'MB'
+
+      if (sizeInMb > 9.99) {
+        this.downloadingAllEpisodes = false
+        this.$toast.error(`Request is too large (${sizeInMbPretty}) should be < 10Mb`)
+        return
+      }
+
+      try {
+        await this.$axios.$post(`/api/podcasts/${this.libraryItemId}/download-episodes`, episodesToDownload)
+        this.downloadingAllEpisodes = false
+        this.$toast.success(this.$getString('ToastStartedDownloadingAllEpisodes', [episodesToDownload.length]))
+      } catch (error) {
+        console.error('Failed to download episodes', error)
+        this.downloadingAllEpisodes = false
+        this.$toast.error(error.response?.data || 'Failed to download episodes')
+      }
     },
     clearDownloadQueue() {
       if (confirm('Are you sure you want to clear episode download queue?')) {
